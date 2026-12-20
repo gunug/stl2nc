@@ -21,6 +21,13 @@ RAPID, TRAVEL, PLUNGE, CUT = 0, 1, 2, 3
 EPS = 1e-4
 LEFT_TOL = 0.1   # mm above the model that counts as left over (uncut) ...
 LEFT_XY = 0.1    # ... and this far sideways from it
+OVER_TOL = 0.02  # mm below the model that counts as cut into it (only with a negative allowance)
+MIN_DIA = 0.02
+
+
+def effective_dia(p):
+    """Diameter the path is planned with: the tool grown (+) or shrunk (-) by the allowance."""
+    return max(p.tool_dia + 2 * p.allowance, MIN_DIA)
 
 
 @dataclass(frozen=True)
@@ -32,6 +39,7 @@ class CamParams:
     feed_plunge: float = 100.0     # 진입속도: going down into the stock, mm/min
     step_down: float = 0.3         # 1회 조각 깊이, mm
     max_depth: float = 0.0         # 최대 가공 깊이 below the top, mm (0 = whole model height)
+    allowance: float = 0.0         # 측면 가공 여유, mm: + leaves stock on the walls, - cuts into them
     stepover: float = 0.4          # distance between passes, fraction of the tool diameter
     safe_z: float = 3.0            # 안전 높이 above the stock top, mm
     spindle: int = 12000           # rpm, 0 = no M3/M5
@@ -42,7 +50,7 @@ class CamParams:
     @property
     def path_key(self):
         """Fields that change the toolpath (the feeds only change the G-code and the time)."""
-        return (self.tool_dia, self.tool_type, self.step_down, self.max_depth, self.stepover,
+        return (self.tool_dia, self.tool_type, self.allowance, self.step_down, self.max_depth, self.stepover,
                 self.safe_z, self.direction, self.origin, self.quality)
 
 
@@ -229,6 +237,8 @@ class Plan:
     leftover: float              # share of the area left more than LEFT_TOL above the target
     leftover_mask: np.ndarray = field(repr=False, default=None)
     origin: tuple = (0.0, 0.0)
+    overcut: float = 0.0         # share of the area cut more than OVER_TOL below the target
+    overcut_mask: np.ndarray = field(repr=False, default=None)
 
     def lengths(self):
         """Path length per move kind, mm."""
@@ -271,9 +281,11 @@ class Cam:
         floor = -(p.max_depth if p.max_depth > 0 else m.height)
         target = np.maximum(np.where(np.isfinite(H), H - m.top, floor), floor)
         kern = tool_kernel(p.tool_dia, p.tool_type, res)
-        ck = (res, nx, ny, p.tool_dia, p.tool_type, floor)
+        ck = (res, nx, ny, p.tool_dia, p.tool_type, floor, p.allowance)
         if ck not in self._cl:
-            cl = dilate(target, kern, floor)
+            # allowance: place the tool as if its radius were R + allowance. The walls move out (+) or
+            # in (-) by that much; flat tops and floors stay where they are
+            cl = dilate(target, tool_kernel(effective_dia(p), p.tool_type, res), floor)
             # moves run in straight lines between pixel samples: lift each sample to the highest of its
             # 3x3 neighbours, so a line between two samples never dips into a wall between them
             cl = np.pad(cl, 1, mode="edge")
@@ -402,8 +414,9 @@ class Cam:
         # steps a raster leaves on a sloped wall are not counted, a gap the tool cannot enter is
         near = dilate(target, tool_kernel(2 * max(LEFT_XY, 2 * res), "flat", res), floor)
         left = result - near > LEFT_TOL + scallop
+        over = target - result > OVER_TOL
         return Plan(p, res, mv, xs, ys, target, result, floor, len(levels), len(rows),
-                    float(left.mean()), left, (ox, oy))
+                    float(left.mean()), left, (ox, oy), float(over.mean()), over)
 
 
 # ---------------------------------------------------------------- G-code
@@ -419,7 +432,8 @@ def gcode(plan, p=None, name="model"):
     h = plan.ys[-1] - plan.ys[0] + plan.res
     L = [f"(stl2nc - {_ascii(name)})",
          f"(tool: {tool} end mill D{p.tool_dia:.3f} mm)",
-         f"(step down {p.step_down:.3f} mm, stepover {p.stepover * 100:.0f}%, depth {-plan.floor:.3f} mm)",
+         f"(step down {p.step_down:.3f} mm, stepover {p.stepover * 100:.0f}%, depth {-plan.floor:.3f} mm, "
+         f"side allowance {p.allowance:+.3f} mm)",
          f"(feed: travel {p.feed_travel:g}, cut {p.feed_cut:g}, plunge {p.feed_plunge:g} mm/min)",
          f"(size X{w:.2f} Y{h:.2f} mm; Z0 = stock top; XY0 = {'lower-left' if p.origin == 'lower_left' else 'center'})",
          "G21 G90 G17 G94",
@@ -474,6 +488,8 @@ def main():
     ap.add_argument("--feed-cut", type=float, default=300.0, help="조각속도 mm/min")
     ap.add_argument("--feed-plunge", type=float, default=100.0, help="진입속도 mm/min")
     ap.add_argument("--step-down", type=float, default=0.3, help="1회 조각 깊이 mm")
+    ap.add_argument("--allowance", type=float, default=0.0,
+                    help="측면 가공 여유 mm: + leaves stock on the walls, - cuts into them")
     ap.add_argument("--depth", type=float, default=None, help="최대 가공 깊이 mm (default: auto)")
     ap.add_argument("--stepover", type=float, default=40, help="%% of the diameter")
     ap.add_argument("--safe-z", type=float, default=3.0)
@@ -486,13 +502,14 @@ def main():
     model = Model.load(a.stl)
     p = CamParams(tool_dia=a.tool, tool_type="ball" if a.ball else "flat", feed_travel=a.feed_travel,
                   feed_cut=a.feed_cut, feed_plunge=a.feed_plunge, step_down=a.step_down,
-                  max_depth=auto_depth(model) if a.depth is None else a.depth, stepover=a.stepover / 100,
+                  allowance=a.allowance, max_depth=auto_depth(model) if a.depth is None else a.depth, stepover=a.stepover / 100,
                   safe_z=a.safe_z, spindle=a.spindle, direction="y" if a.along_y else "x",
                   origin="center" if a.center else "lower_left", quality=a.quality)
     plan = Cam(model).plan(p)
     n = save_nc(a.nc, plan)
     print(f"{a.nc}: {n} lines, {plan.levels} levels x {plan.passes} passes, depth {-plan.floor:.2f} mm, "
-          f"~{plan.minutes():.1f} min, left over {plan.leftover * 100:.1f}%  ({time.time() - t0:.1f}s)")
+          f"~{plan.minutes():.1f} min, left over {plan.leftover * 100:.1f}%, cut into {plan.overcut * 100:.1f}%  "
+          f"({time.time() - t0:.1f}s)")
 
 
 if __name__ == "__main__":

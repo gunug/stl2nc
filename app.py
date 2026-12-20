@@ -36,12 +36,13 @@ STOCK_TOP = np.array([222, 190, 140])     # uncut stock surface
 STOCK_DEEP = np.array([150, 105, 60])     # deepest cut
 STOCK_SIDE = np.array([120, 85, 50])
 LEFT_COL = np.array([225, 60, 60])        # 덜 깎인 부분: the tool cannot reach the model there
+OVER_COL = np.array([60, 130, 235])       # 더 깎인 부분: cut into the model (negative allowance)
 CUT_COL = "#ffd400"                       # cutting moves
 MOVE_COL = "#40c8ff"                      # moves above the stock
 MODEL_COL = "#6aa0ff"
 MAX_VIEW_PTS = 400_000
 
-DEFAULTS = dict(tool_dia=1.0, feed_travel=1000.0, feed_cut=300.0, feed_plunge=100.0, spindle=12000,
+DEFAULTS = dict(tool_dia=1.0, allowance=0.0, feed_travel=1000.0, feed_cut=300.0, feed_plunge=100.0, spindle=12000,
                 step_down=0.3, safe_z=3.0, stepover=40.0)
 
 
@@ -335,9 +336,16 @@ class Main(QMainWindow):
         self.tool_type = _combo(["평 엔드밀 (Flat)", "볼 엔드밀 (Ball)"])
         self.tool_dia = Slider(0.1, 12.7, 0.05, DEFAULTS["tool_dia"], 2, " mm")
         self.tool_dia.setToolTip("엔드밀 지름. 이보다 좁은 틈은 깎이지 않습니다 (빨간색으로 표시)")
-        self._watch(self.tool_type, self.tool_dia)
+        self.allowance = Slider(-0.5, 0.5, 0.01, DEFAULTS["allowance"], 2, " mm")
+        self.allowance.setToolTip("옆벽에 남기는 여유.\n"
+                                  "+ : 벽 바깥에 이만큼 재료를 더 남김 (황삭 후 마무리용)\n"
+                                  "0 : 모델 안쪽으로 절대 파고들지 않음 (기본)\n"
+                                  "- : 벽을 이만큼 안쪽으로 더 깎음 (덜 깎인 곳을 줄일 때, 파란색으로 표시)\n"
+                                  "윗면·바닥면 높이는 그대로입니다")
+        self._watch(self.tool_type, self.tool_dia, self.allowance)
         f.addRow("종류", self.tool_type)
         f.addRow("엔드밀 크기 (지름)", self.tool_dia)
+        f.addRow("측면 가공 여유", self.allowance)
         return g
 
     def _group_speed(self):
@@ -391,13 +399,14 @@ class Main(QMainWindow):
         lay = QVBoxLayout(g)
         self.show_path = QCheckBox("공구 경로 (노랑 = 깎기, 하늘 = 이동)")
         self.show_model = QCheckBox("원본 모델 겹쳐 보기")
-        self.show_left = QCheckBox("덜 깎인 부분 빨간색 표시")
+        self.show_left = QCheckBox("덜 깎인 부분 빨강, 더 깎인 부분 파랑")
         self.show_left.setChecked(True)
         for w in (self.show_path, self.show_model, self.show_left):
             w.toggled.connect(lambda *_: self._redraw())
             lay.addWidget(w)
         note = QLabel("미리보기 = 이 G-code 로 깎았을 때 남는 모양. 빨간색은 엔드밀이 들어가지 못해 "
-                      "모델보다 0.1 mm 넘게 높게 남는 곳입니다 (좁은 틈, 경사벽 계단).")
+                      "모델보다 0.1 mm 넘게 높게 남는 곳 (좁은 틈, 경사벽 계단), 파란색은 "
+                      "측면 가공 여유를 - 로 두어 모델 안쪽까지 깎인 곳입니다.")
         note.setWordWrap(True)
         note.setStyleSheet("color:#999")
         lay.addWidget(note)
@@ -406,7 +415,7 @@ class Main(QMainWindow):
     # --- params
     def params(self):
         return core.CamParams(
-            tool_dia=self.tool_dia.value(), tool_type="ball" if self.tool_type.currentIndex() == 1 else "flat",
+            tool_dia=self.tool_dia.value(), allowance=self.allowance.value(), tool_type="ball" if self.tool_type.currentIndex() == 1 else "flat",
             feed_travel=self.feed_travel.value(), feed_cut=self.feed_cut.value(),
             feed_plunge=self.feed_plunge.value(), step_down=self.step_down.value(),
             max_depth=self.max_depth.value(), stepover=self.stepover.value() / 100, safe_z=self.safe_z.value(),
@@ -475,7 +484,9 @@ class Main(QMainWindow):
         w, h = plan.xs[-1] - plan.xs[0] + plan.res, plan.ys[-1] - plan.ys[0] + plan.res
         msg = (f"{w:.1f} x {h:.1f} mm, 깊이 {-plan.floor:.2f} mm  |  {plan.levels}단 x {plan.passes}줄  |  "
                f"깎기 {L[core.CUT] / 1000:.2f} m  |  예상 시간 {_fmt_min(plan.minutes(p))}  |  "
-               f"덜 깎임 {plan.leftover * 100:.1f}%  |  격자 {plan.res:.3f} mm, 계산 {plan.seconds:.1f}초")
+               f"덜 깎임 {plan.leftover * 100:.1f}%"
+               + (f", 더 깎임 {plan.overcut * 100:.1f}%" if plan.overcut > 0 else "")
+               + f"  |  격자 {plan.res:.3f} mm, 계산 {plan.seconds:.1f}초")
         self.status.showMessage(msg)
 
     # --- drawing
@@ -493,7 +504,9 @@ class Main(QMainWindow):
         R = plan.result
         st = max(1, int(np.ceil(np.sqrt(R.size / MAX_VIEW_PTS))))
         R, xs, ys = R[::st, ::st], plan.xs[::st], plan.ys[::st]
-        left = plan.leftover_mask[::st, ::st] if self.show_left.isChecked() else np.zeros(R.shape, bool)
+        marks = self.show_left.isChecked()
+        left = plan.leftover_mask[::st, ::st] if marks else np.zeros(R.shape, bool)
+        over = plan.overcut_mask[::st, ::st] if marks else np.zeros(R.shape, bool)
         # a one-pixel skirt down to the model's bottom makes the stock look like a block
         bottom = min(-self.cam.model.height, plan.floor - 0.5)
         Z = np.pad(R, 1, constant_values=bottom)
@@ -504,6 +517,7 @@ class Main(QMainWindow):
         rgb = STOCK_TOP * (1 - t) + STOCK_DEEP * t
         rgb[Z <= bottom + 1e-9] = STOCK_SIDE
         rgb[1:-1, 1:-1][left] = LEFT_COL
+        rgb[1:-1, 1:-1][over] = OVER_COL
         grid = pv.StructuredGrid()
         grid.points = np.column_stack([X.ravel(), Y.ravel(), Z.ravel()])
         grid.dimensions = (len(xp), len(yp), 1)
