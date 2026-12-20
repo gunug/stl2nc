@@ -1,0 +1,4 @@
+numpy
+PySide6
+pyvista
+pyvistaqt
