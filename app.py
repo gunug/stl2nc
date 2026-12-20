@@ -42,7 +42,7 @@ MOVE_COL = "#40c8ff"                      # moves above the stock
 MODEL_COL = "#6aa0ff"
 MAX_VIEW_PTS = 400_000
 
-DEFAULTS = dict(tool_dia=1.0, allowance=0.0, feed_travel=1000.0, feed_cut=300.0, feed_plunge=100.0, spindle=12000,
+DEFAULTS = dict(tool_dia=1.0, v_angle=30.0, tip_dia=0.2, allowance=0.0, feed_travel=1000.0, feed_cut=300.0, feed_plunge=100.0, spindle=12000,
                 step_down=0.3, safe_z=3.0, stepover=40.0)
 
 
@@ -306,6 +306,7 @@ class Main(QMainWindow):
         pl.addWidget(self._group_depth())
         pl.addWidget(self._group_path())
         pl.addWidget(self._group_view())
+        self._tool_changed()
         pl.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidget(panel)
@@ -333,8 +334,12 @@ class Main(QMainWindow):
 
     def _group_tool(self):
         g, f = self._form("공구")
-        self.tool_type = _combo(["평 엔드밀 (Flat)", "볼 엔드밀 (Ball)"])
-        self.tool_dia = Slider(0.1, 12.7, 0.05, DEFAULTS["tool_dia"], 2, " mm")
+        self.tool_type = _combo(["평 엔드밀 (Flat)", "볼 엔드밀 (Ball)", "V비트 (V-bit)"])
+        self.v_angle = Slider(5, 120, 1, DEFAULTS["v_angle"], 0, " °")
+        self.v_angle.setToolTip("V비트 끝 각도 (양쪽 날 사이 각도). 작을수록 뾰족하고 좁은 틈에 깊이 들어갑니다")
+        self.tip_dia = Slider(0.0, 2.0, 0.01, DEFAULTS["tip_dia"], 2, " mm")
+        self.tip_dia.setToolTip("V비트 끝의 평평한 부분 지름. 뾰족하면 0")
+        self.tool_dia = Slider(0.1, 12.7, 0.005, DEFAULTS["tool_dia"], 3, " mm")
         self.tool_dia.setToolTip("엔드밀 지름. 이보다 좁은 틈은 깎이지 않습니다 (빨간색으로 표시)")
         self.allowance = Slider(-0.5, 0.5, 0.01, DEFAULTS["allowance"], 2, " mm")
         self.allowance.setToolTip("옆벽에 남기는 여유.\n"
@@ -342,11 +347,28 @@ class Main(QMainWindow):
                                   "0 : 모델 안쪽으로 절대 파고들지 않음 (기본)\n"
                                   "- : 벽을 이만큼 안쪽으로 더 깎음 (덜 깎인 곳을 줄일 때, 파란색으로 표시)\n"
                                   "윗면·바닥면 높이는 그대로입니다")
-        self._watch(self.tool_type, self.tool_dia, self.allowance)
+        self._watch(self.tool_type, self.tool_dia, self.allowance, self.v_angle, self.tip_dia)
+        self.tool_type.currentIndexChanged.connect(self._tool_changed)
+        self.tool_form = f
+        self.dia_label = QLabel("엔드밀 크기 (지름)")
         f.addRow("종류", self.tool_type)
-        f.addRow("엔드밀 크기 (지름)", self.tool_dia)
+        f.addRow(self.dia_label, self.tool_dia)
+        f.addRow("V비트 각도", self.v_angle)
+        f.addRow("V비트 끝 지름", self.tip_dia)
         f.addRow("측면 가공 여유", self.allowance)
+        self._tool_changed()
         return g
+
+    def _tool_changed(self, *_):
+        v = self.tool_type.currentIndex() == 2
+        self.tool_form.setRowVisible(self.v_angle, v)
+        self.tool_form.setRowVisible(self.tip_dia, v)
+        self.dia_label.setText("몸통 지름" if v else "엔드밀 크기 (지름)")
+        self.tool_dia.setToolTip("V비트 날이 가장 넓어지는 지름 (보통 생크 지름)" if v else
+                                 "엔드밀 지름. 이보다 좁은 틈은 깎이지 않습니다 (빨간색으로 표시)")
+        if hasattr(self, "stepover"):
+            self.stepover.setToolTip("옆 줄과의 간격, V비트 끝 지름 대비. 100% 이하면 바닥이 평평합니다" if v else
+                                     "옆 줄과의 간격, 엔드밀 지름 대비")
 
     def _group_speed(self):
         g, f = self._form("속도")
@@ -381,7 +403,7 @@ class Main(QMainWindow):
 
     def _group_path(self):
         g, f = self._form("경로")
-        self.stepover = Slider(5, 95, 1, DEFAULTS["stepover"], 0, " %")
+        self.stepover = Slider(5, 200, 1, DEFAULTS["stepover"], 0, " %")
         self.stepover.setToolTip("옆 줄과의 간격, 엔드밀 지름 대비")
         self.direction = _combo(["X 방향 (가로)", "Y 방향 (세로)"])
         self.origin = _combo(["왼쪽 아래", "가운데"], "X0 Y0 위치. Z0 은 항상 재료 윗면")
@@ -415,7 +437,8 @@ class Main(QMainWindow):
     # --- params
     def params(self):
         return core.CamParams(
-            tool_dia=self.tool_dia.value(), allowance=self.allowance.value(), tool_type="ball" if self.tool_type.currentIndex() == 1 else "flat",
+            tool_dia=self.tool_dia.value(), allowance=self.allowance.value(), tool_type=("flat", "ball", "vbit")[self.tool_type.currentIndex()],
+            v_angle=self.v_angle.value(), tip_dia=self.tip_dia.value(),
             feed_travel=self.feed_travel.value(), feed_cut=self.feed_cut.value(),
             feed_plunge=self.feed_plunge.value(), step_down=self.step_down.value(),
             max_depth=self.max_depth.value(), stepover=self.stepover.value() / 100, safe_z=self.safe_z.value(),
@@ -432,6 +455,7 @@ class Main(QMainWindow):
             w.blockSignals(True)
             w.setCurrentIndex(i)
             w.blockSignals(False)
+        self._tool_changed()
         if self.cam:
             self.max_depth.setValue(core.auto_depth(self.cam.model), quiet=True)
         self.schedule("path")

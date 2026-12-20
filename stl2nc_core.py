@@ -25,22 +25,19 @@ OVER_TOL = 0.02  # mm below the model that counts as cut into it (only with a ne
 MIN_DIA = 0.02
 
 
-def effective_dia(p):
-    """Diameter the path is planned with: the tool grown (+) or shrunk (-) by the allowance."""
-    return max(p.tool_dia + 2 * p.allowance, MIN_DIA)
-
-
 @dataclass(frozen=True)
 class CamParams:
-    tool_dia: float = 1.0          # 엔드밀 지름, mm
-    tool_type: str = "flat"        # flat | ball
+    tool_dia: float = 1.0          # 엔드밀 지름, mm (V-bit: 몸통 지름, the widest the cone gets)
+    tool_type: str = "flat"        # flat | ball | vbit
+    v_angle: float = 30.0          # V-bit included angle, degrees
+    tip_dia: float = 0.2           # V-bit flat tip diameter, mm
     feed_travel: float = 1000.0    # 이송속도: moves above the stock that do not cut, mm/min
     feed_cut: float = 300.0        # 조각속도: cutting moves, mm/min
     feed_plunge: float = 100.0     # 진입속도: going down into the stock, mm/min
     step_down: float = 0.3         # 1회 조각 깊이, mm
     max_depth: float = 0.0         # 최대 가공 깊이 below the top, mm (0 = whole model height)
     allowance: float = 0.0         # 측면 가공 여유, mm: + leaves stock on the walls, - cuts into them
-    stepover: float = 0.4          # distance between passes, fraction of the tool diameter
+    stepover: float = 0.4          # distance between passes, fraction of the tool diameter (V-bit: tip)
     safe_z: float = 3.0            # 안전 높이 above the stock top, mm
     spindle: int = 12000           # rpm, 0 = no M3/M5
     direction: str = "x"           # passes along x | y
@@ -50,7 +47,7 @@ class CamParams:
     @property
     def path_key(self):
         """Fields that change the toolpath (the feeds only change the G-code and the time)."""
-        return (self.tool_dia, self.tool_type, self.allowance, self.step_down, self.max_depth, self.stepover,
+        return (self.tool_dia, self.tool_type, self.v_angle, self.tip_dia, self.allowance, self.step_down, self.max_depth, self.stepover,
                 self.safe_z, self.direction, self.origin, self.quality)
 
 
@@ -164,18 +161,41 @@ class Kernel:
     prof: np.ndarray   # height of the tool's surface above its tip at that offset, mm
 
 
-def tool_kernel(dia, kind, res):
-    R = dia / 2
-    rf = R / res
+def tool_reach(p, depth):
+    """Widest radius of the tool that can touch the stock when the tip is `depth` deep. A V-bit's
+    cone only gets wide high up: beyond this radius it is above the stock top."""
+    R = p.tool_dia / 2
+    if p.tool_type != "vbit":
+        return R
+    return min(R, p.tip_dia / 2 + depth * math.tan(math.radians(p.v_angle) / 2))
+
+
+def profile(p, d):
+    """Height of the tool's surface above its tip at distance d (mm) from its axis."""
+    R = p.tool_dia / 2
+    if p.tool_type == "ball":
+        return R - np.sqrt(np.maximum(R * R - d * d, 0))
+    if p.tool_type == "vbit":
+        return np.maximum(d - p.tip_dia / 2, 0) / math.tan(math.radians(p.v_angle) / 2)
+    return np.zeros_like(d)
+
+
+def disk_kernel(radius, res):
+    return _kernel(radius / res, res, True, lambda d: np.zeros_like(d))
+
+
+def tool_kernel(p, res, depth, grow=0.0):
+    """The tool as offsets and heights. grow (= side allowance) widens it sideways: the profile
+    starts `grow` further out (or further in when negative)."""
+    reach = max(tool_reach(p, depth) + grow, MIN_DIA / 2)
+    return _kernel(reach / res, res, p.tool_type == "flat", lambda d: profile(p, np.maximum(d - grow, 0)))
+
+
+def _kernel(rf, res, flat, prof_fn):
     rpx = int(math.floor(rf + 1e-9))
     oy, ox = np.mgrid[-rpx:rpx + 1, -rpx:rpx + 1]
     m = ox * ox + oy * oy <= rf * rf + 1e-9
-    dist = np.hypot(ox[m], oy[m]) * res
-    if kind == "ball":
-        prof = R - np.sqrt(np.maximum(R * R - dist * dist, 0))
-    else:
-        prof = np.zeros_like(dist)
-    return Kernel(rf, rpx, kind != "ball", oy[m], ox[m], prof)
+    return Kernel(rf, rpx, flat, oy[m], ox[m], prof_fn(np.hypot(ox[m], oy[m]) * res))
 
 
 def run_max(a, L):
@@ -262,10 +282,13 @@ class Cam:
         self._h = {}
         self._cl = {}
 
+    def depth(self, p):
+        return p.max_depth if p.max_depth > 0 else self.model.height
+
     def grid(self, p):
         ppr, cap = QUALITY[p.quality]
         w, h = (float(v) for v in self.model.size[:2])
-        res = max(p.tool_dia / 2 / ppr, 0.005, math.sqrt(max(w * h, 1e-9) / cap))
+        res = max(tool_reach(p, self.depth(p)) / ppr, 0.005, math.sqrt(max(w * h, 1e-9) / cap))
         return res, max(1, math.ceil(w / res)), max(1, math.ceil(h / res))
 
     def height(self, res, nx, ny):
@@ -278,14 +301,15 @@ class Cam:
         m = self.model
         res, nx, ny = self.grid(p)
         H = self.height(res, nx, ny)
-        floor = -(p.max_depth if p.max_depth > 0 else m.height)
+        depth = self.depth(p)
+        floor = -depth
         target = np.maximum(np.where(np.isfinite(H), H - m.top, floor), floor)
-        kern = tool_kernel(p.tool_dia, p.tool_type, res)
-        ck = (res, nx, ny, p.tool_dia, p.tool_type, floor, p.allowance)
+        kern = tool_kernel(p, res, depth)
+        ck = (res, nx, ny, p.tool_dia, p.tool_type, p.v_angle, p.tip_dia, floor, p.allowance)
         if ck not in self._cl:
-            # allowance: place the tool as if its radius were R + allowance. The walls move out (+) or
-            # in (-) by that much; flat tops and floors stay where they are
-            cl = dilate(target, tool_kernel(effective_dia(p), p.tool_type, res), floor)
+            # allowance: place the tool as if it were that much wider (or narrower). The walls move out
+            # (+) or in (-) by that much; flat tops and floors stay where they are
+            cl = dilate(target, tool_kernel(p, res, depth, p.allowance), floor)
             # moves run in straight lines between pixel samples: lift each sample to the highest of its
             # 3x3 neighbours, so a line between two samples never dips into a wall between them
             cl = np.pad(cl, 1, mode="edge")
@@ -301,13 +325,14 @@ class Cam:
         along_y = p.direction == "y"
         A = CL.T if along_y else CL
         nrow = A.shape[0]
-        step = max(1, int(round(p.stepover * p.tool_dia / res)))
+        base = max(p.tip_dia, MIN_DIA) if p.tool_type == "vbit" else p.tool_dia
+        step = max(1, int(round(p.stepover * base / res)))
         rows = list(range(0, nrow, step))
         if rows[-1] != nrow - 1:
             rows.append(nrow - 1)
-        R = p.tool_dia / 2
-        half = min(step * res / 2, R)
-        scallop = R - math.sqrt(R * R - half * half) if p.tool_type == "ball" else 0.0
+        # ridge left between two passes on a flat floor
+        half = min(step * res / 2, tool_reach(p, depth))
+        scallop = min(float(profile(p, np.array(half))), depth)
         clear = 0.2 + scallop
         link_max = max(2 * p.tool_dia, 2.0)
         safe = p.safe_z
@@ -412,7 +437,7 @@ class Cam:
         result = np.minimum(erode(tip, kern), 0.0)
         # left over = higher than the model anywhere within LEFT_XY: a wall one pixel off or the small
         # steps a raster leaves on a sloped wall are not counted, a gap the tool cannot enter is
-        near = dilate(target, tool_kernel(2 * max(LEFT_XY, 2 * res), "flat", res), floor)
+        near = dilate(target, disk_kernel(max(LEFT_XY, 2 * res), res), floor)
         left = result - near > LEFT_TOL + scallop
         over = target - result > OVER_TOL
         return Plan(p, res, mv, xs, ys, target, result, floor, len(levels), len(rows),
@@ -427,11 +452,12 @@ def _ascii(s):
 
 def gcode(plan, p=None, name="model"):
     p = p or plan.params
-    tool = "ball" if p.tool_type == "ball" else "flat"
+    tool = {"ball": f"ball end mill D{p.tool_dia:.3f} mm", "flat": f"flat end mill D{p.tool_dia:.3f} mm",
+            "vbit": f"V-bit {p.v_angle:g} deg, tip D{p.tip_dia:.3f}, body D{p.tool_dia:.3f} mm"}[p.tool_type]
     w = plan.xs[-1] - plan.xs[0] + plan.res
     h = plan.ys[-1] - plan.ys[0] + plan.res
     L = [f"(stl2nc - {_ascii(name)})",
-         f"(tool: {tool} end mill D{p.tool_dia:.3f} mm)",
+         f"(tool: {tool})",
          f"(step down {p.step_down:.3f} mm, stepover {p.stepover * 100:.0f}%, depth {-plan.floor:.3f} mm, "
          f"side allowance {p.allowance:+.3f} mm)",
          f"(feed: travel {p.feed_travel:g}, cut {p.feed_cut:g}, plunge {p.feed_plunge:g} mm/min)",
@@ -484,6 +510,9 @@ def main():
     ap.add_argument("nc")
     ap.add_argument("--tool", type=float, default=1.0, help="end mill diameter, mm")
     ap.add_argument("--ball", action="store_true", help="ball end mill (default flat)")
+    ap.add_argument("--vbit", type=float, default=None, metavar="ANGLE",
+                    help="V-bit with this included angle (degrees); --tool is then its body diameter")
+    ap.add_argument("--tip", type=float, default=0.2, help="V-bit tip diameter, mm")
     ap.add_argument("--feed-travel", type=float, default=1000.0, help="이송속도 mm/min")
     ap.add_argument("--feed-cut", type=float, default=300.0, help="조각속도 mm/min")
     ap.add_argument("--feed-plunge", type=float, default=100.0, help="진입속도 mm/min")
@@ -500,7 +529,8 @@ def main():
     a = ap.parse_args()
     t0 = time.time()
     model = Model.load(a.stl)
-    p = CamParams(tool_dia=a.tool, tool_type="ball" if a.ball else "flat", feed_travel=a.feed_travel,
+    p = CamParams(tool_dia=a.tool, tool_type="vbit" if a.vbit else "ball" if a.ball else "flat",
+                  v_angle=a.vbit or 30.0, tip_dia=a.tip, feed_travel=a.feed_travel,
                   feed_cut=a.feed_cut, feed_plunge=a.feed_plunge, step_down=a.step_down,
                   allowance=a.allowance, max_depth=auto_depth(model) if a.depth is None else a.depth, stepover=a.stepover / 100,
                   safe_z=a.safe_z, spindle=a.spindle, direction="y" if a.along_y else "x",
